@@ -239,3 +239,72 @@ class AuthRecoveryAcceptedSerializer(Serializer[AuthRecoveryAcceptedSerializerRe
         **kwargs: Any,
     ) -> AuthRecoveryAcceptedSerializerResponse:
         return {"detail": "If an eligible account exists, a recovery email has been sent."}
+
+
+class AuthOrganizationConfigOrganization(TypedDict):
+    avatarUrl: str | None
+    name: str
+    slug: str
+
+
+class AuthOrganizationConfigProvider(TypedDict):
+    key: str
+    name: str
+
+
+class AuthOrganizationConfig:
+    def __init__(
+        self,
+        *,
+        authenticated: bool,
+        user_is_authenticated: bool,
+        can_register: bool,
+        join_request_url: str | None,
+        login_method: Literal["password", "sso"],
+        sso_required: bool,
+        organization: AuthOrganizationConfigOrganization,
+        provider: AuthOrganizationConfigProvider | None,
+        warnings: list[str],
+    ) -> None:
+        self.authenticated = authenticated
+        self.user_is_authenticated = user_is_authenticated
+        self.can_register = can_register
+        self.join_request_url = join_request_url
+        self.login_method = login_method
+        self.sso_required = sso_required
+        self.organization = organization
+        self.provider = provider
+        self.warnings = warnings
+
+
+class AuthOrganizationConfigSerializerResponse(TypedDict):
+    authenticated: bool
+    userIsAuthenticated: bool
+    canRegister: bool
+    joinRequestUrl: str | None
+    loginMethod: Literal["password", "sso"]
+    ssoRequired: bool
+    organization: AuthOrganizationConfigOrganization
+    provider: AuthOrganizationConfigProvider | None
+    warnings: list[str]
+
+
+class AuthOrganizationConfigSerializer(Serializer[AuthOrganizationConfigSerializerResponse]):
+    def serialize(
+        self,
+        obj: AuthOrganizationConfig,
+        attrs: Mapping[str, Any],
+        user: User | RpcUser | AnonymousUser,
+        **kwargs: Any,
+    ) -> AuthOrganizationConfigSerializerResponse:
+        return {
+            "authenticated": obj.authenticated,
+            "userIsAuthenticated": obj.user_is_authenticated,
+            "canRegister": obj.can_register,
+            "joinRequestUrl": obj.join_request_url,
+            "loginMethod": obj.login_method,
+            "ssoRequired": obj.sso_required,
+            "organization": obj.organization,
+            "provider": obj.provider,
+            "warnings": obj.warnings,
+        }
