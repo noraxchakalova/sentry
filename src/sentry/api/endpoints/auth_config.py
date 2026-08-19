@@ -10,6 +10,7 @@ from sentry import newsletter
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, control_silo_endpoint
+from sentry.api.serializers.rest_framework import convert_dict_key_case, snake_to_camel_case
 from sentry.constants import WARN_SESSION_EXPIRED
 from sentry.http import get_server_hostname
 from sentry.models.organization import Organization
@@ -91,6 +92,13 @@ class AuthConfigEndpoint(Endpoint, OrganizationMixin):
         if "session_expired" in request.COOKIES:
             context["warning"] = WARN_SESSION_EXPIRED
 
-        context.update(additional_context.run_callbacks(request))
+        additional_login_context = convert_dict_key_case(
+            additional_context.run_callbacks(request), snake_to_camel_case
+        )
+        login_banner = additional_login_context.pop("loginBanner", None)
+        context.update(additional_login_context)
+
+        if login_banner:
+            context["loginBanner"] = login_banner
 
         return context
