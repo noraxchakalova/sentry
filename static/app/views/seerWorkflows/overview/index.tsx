@@ -59,7 +59,7 @@ export default function AutofixOverview() {
   return (
     <Feature
       organization={organization}
-      features="seer-night-shift-ui"
+      features="autofix-overview-page"
       renderDisabled={() => <NoAccess />}
     >
       <PageFiltersContainer

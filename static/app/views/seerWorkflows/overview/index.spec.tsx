@@ -31,7 +31,7 @@ import {useOverviewSeerDrawer} from 'sentry/views/seerWorkflows/overview/useOver
 
 describe('AutofixOverview', () => {
   const organization = OrganizationFixture({
-    features: ['seer-night-shift-ui', 'gen-ai-features'],
+    features: ['autofix-overview-page', 'gen-ai-features'],
   });
   const basePath = `/organizations/${organization.slug}/issues/autofix/overview/`;
 
@@ -320,7 +320,7 @@ describe('AutofixOverview', () => {
       mockDrawerFor('2');
 
       const {router} = render(<AutofixOverview />, {
-        organization: OrganizationFixture({features: ['seer-night-shift-ui']}),
+        organization: OrganizationFixture({features: ['autofix-overview-page']}),
         initialRouterConfig: {
           location: {pathname: basePath, query: {seerDrawer: '2'}},
         },
@@ -1582,7 +1582,7 @@ describe('AutofixOverview', () => {
 
     render(<AutofixOverview />, {
       organization: OrganizationFixture({
-        features: ['seer-night-shift-ui', 'seer-user-billing-launch'],
+        features: ['autofix-overview-page', 'seer-user-billing-launch'],
       }),
       initialRouterConfig: {location: {pathname: basePath}},
     });
@@ -1599,7 +1599,7 @@ describe('AutofixOverview', () => {
 
     render(<AutofixOverview />, {
       organization: OrganizationFixture({
-        features: ['seer-night-shift-ui', 'seat-based-seer-enabled'],
+        features: ['autofix-overview-page', 'seat-based-seer-enabled'],
       }),
       initialRouterConfig: {location: {pathname: basePath}},
     });
