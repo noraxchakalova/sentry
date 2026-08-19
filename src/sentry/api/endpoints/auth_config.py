@@ -10,11 +10,14 @@ from sentry import newsletter
 from sentry.api.api_owners import ApiOwner
 from sentry.api.api_publish_status import ApiPublishStatus
 from sentry.api.base import Endpoint, control_silo_endpoint
+from sentry.api.serializers.models.auth import serialize_auth_mfa_required
 from sentry.constants import WARN_SESSION_EXPIRED
 from sentry.http import get_server_hostname
 from sentry.models.organization import Organization
+from sentry.users.models.authenticator import Authenticator
 from sentry.utils.auth import (
     get_org_redirect_url,
+    get_pending_2fa_user,
     has_user_registration,
     initiate_login,
     is_valid_redirect,
@@ -42,6 +45,17 @@ class AuthConfigEndpoint(Endpoint, OrganizationMixin):
         """
         if request.user.is_authenticated:
             return self.respond_authenticated(request)
+
+        pending_user = get_pending_2fa_user(request)
+        if pending_user is not None:
+            interfaces = Authenticator.objects.all_interfaces_for_user(pending_user)
+            payload = self.prepare_login_context(request, *args, **kwargs)
+            payload.update(
+                serialize_auth_mfa_required(
+                    pending_user, [interface.interface_id for interface in interfaces]
+                )
+            )
+            return Response(payload)
 
         next_uri = self.get_next_uri(request)
 
