@@ -10,7 +10,12 @@ from django.db.models import F
 from sentry import features
 from sentry.issues.grouptype import LLMCacheUsageGroupType
 from sentry.issues.ingest import hash_fingerprint
-from sentry.llm_cache_detection.detection import DETECTION_WINDOW_DAYS, CallSiteStats
+from sentry.llm_cache_detection.detection import (
+    DETECTION_WINDOW_DAYS,
+    AgentLabelSource,
+    CallSiteStats,
+    CallSiteWarmth,
+)
 from sentry.llm_cache_detection.issue_platform_adapter import create_fingerprint
 from sentry.llm_cache_detection.query import SampleCall
 from sentry.models.group import GroupStatus
@@ -21,6 +26,7 @@ from sentry.tasks import llm_cache_issue_detection
 from sentry.tasks.llm_cache_issue_detection import (
     FINDINGS_PER_PROJECT_LIMIT,
     MAX_PRESENCE_PROBES_PER_PROJECT,
+    MAX_WARMTH_PROBES_PER_PROJECT,
     detect_llm_cache_issues_for_project,
     run_llm_cache_issue_detection,
 )
@@ -48,12 +54,28 @@ SAMPLE_CALLS = [
         cache_creation_tokens=0,
     ),
 ]
-SAMPLE_TRACE_IDS = [sample.trace_id for sample in SAMPLE_CALLS]
+
+
+# Synthetic prompts, invented for the test: a variable head in front of a stable
+# body, which is the shape the diagnosis exists to name. Real prompt text never
+# goes in a fixture.
+STABLE_PROMPT_BODY = "Summarize the rows below and cite each one.\n" * 100
+DIVERGING_PROMPTS = [
+    f'[{{"role": "system", "content": "As of 2026-08-19T10:15:00Z. {STABLE_PROMPT_BODY}"}}]',
+    f'[{{"role": "system", "content": "As of 2026-08-19T11:47:31Z. {STABLE_PROMPT_BODY}"}}]',
+]
+
+
+def bursty(stats: CallSiteStats) -> CallSiteWarmth:
+    """Warmth for a call site whose calls arrive close enough together to cache."""
+    return CallSiteWarmth(total_call_count=stats.call_count, warm_call_count=stats.call_count * 0.9)
+
 
 # Not caching: near-zero hit rate at eligible volume.
 NOT_CACHING_STATS = CallSiteStats(
-    transaction="seer.code_review.pr_review_step.pr_review_task",
-    span_description="generate_content generate_structured",
+    agent_label="PR Review",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content generate_structured",
     model="gemini-2.5-pro",
     call_count=169_000,
     sum_input_tokens=464_412_000,
@@ -64,8 +86,9 @@ NOT_CACHING_STATS = CallSiteStats(
 
 # Healthy call site on the same model: the contrast anchor for NOT_CACHING_STATS.
 ANCHOR_STATS = CallSiteStats(
-    transaction="seer.automation.agent.explorer_main_task",
-    span_description="generate_content gemini_generation",
+    agent_label="Explorer",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content gemini_generation",
     model="gemini-2.5-pro",
     call_count=21_000,
     sum_input_tokens=558_600_000,
@@ -76,8 +99,9 @@ ANCHOR_STATS = CallSiteStats(
 
 # Thrash: cache writes vastly exceed reads.
 THRASH_STATS = CallSiteStats(
-    transaction="/v1/automation/malicious-issue-detection/classify",
-    span_description="generate_content anthropic_generation",
+    agent_label="Malicious Issue Detection",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content anthropic_generation",
     model="claude-sonnet-5",
     call_count=2_805,
     sum_input_tokens=15_149_805,
@@ -88,8 +112,9 @@ THRASH_STATS = CallSiteStats(
 
 # Ineligible: avg input below the cacheable minimum.
 INELIGIBLE_STATS = CallSiteStats(
-    transaction="seer.automation.summarization.supergroup_summarization",
-    span_description="generate_content generate_structured",
+    agent_label="Supergroup Summarization",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content generate_structured",
     model="gemini-3.1-flash-lite",
     call_count=1_760_000,
     sum_input_tokens=795_520_000,
@@ -100,8 +125,9 @@ INELIGIBLE_STATS = CallSiteStats(
 
 # Instrumentation gap candidate: no cache attributes recorded at all.
 GAP_STATS = CallSiteStats(
-    transaction="seer.code_review.pr_review_step.pr_review_task",
-    span_description="generate_content anthropic_web_search",
+    agent_label="PR Review",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content anthropic_web_search",
     model="claude-haiku-4-5",
     call_count=62_553,
     sum_input_tokens=2_203_429_425,
@@ -113,8 +139,9 @@ GAP_STATS = CallSiteStats(
 # Gemini never records zero cache values, so wholly-absent attributes on an
 # eligible workload are a genuine 0% hit rate, not an instrumentation gap.
 GEMINI_ZERO_STATS = CallSiteStats(
-    transaction="seer.automation.lightweight_rca",
-    span_description="generate_content generate_structured",
+    agent_label="Lightweight RCA",
+    agent_label_source=AgentLabelSource.AGENT_NAME,
+    span_name="generate_content generate_structured",
     model="gemini-3.1-flash-lite",
     call_count=5_236_000,
     sum_input_tokens=15_006_376_000,
@@ -206,6 +233,23 @@ class RunLLMCacheIssueDetectionTest(TestCase):
 @patch("sentry.tasks.llm_cache_issue_detection.count_spans_with_cache_attributes")
 @patch("sentry.tasks.llm_cache_issue_detection.fetch_call_site_stats")
 class DetectLLMCacheIssuesForProjectTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Warmth costs a query per candidate, so it is patched here rather than
+        # carried on the stats. Which call sites the floors let through is
+        # settled in the detection tests; these are about what the pipeline does
+        # with one once they have.
+        self.mock_fetch_warmth = self.enterContext(
+            patch("sentry.tasks.llm_cache_issue_detection.fetch_call_site_warmth")
+        )
+        self.mock_fetch_warmth.side_effect = lambda project, stats, window: bursty(stats)
+        # Prompt text is opt-in and usually absent, so the default here is a
+        # query that ran and came back with nothing.
+        self.mock_fetch_prompts = self.enterContext(
+            patch("sentry.tasks.llm_cache_issue_detection.fetch_sample_prompts")
+        )
+        self.mock_fetch_prompts.return_value = []
+
     def enabled_features(self) -> AbstractContextManager[Any]:
         return self.feature({DETECTION_FEATURE: True, INGEST_FEATURE: True})
 
@@ -241,19 +285,17 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
             assert occurrence.project_id == project.id
             assert occurrence.level == "warning"
             assert occurrence.evidence_data["window_days"] == 7
-            assert occurrence.evidence_data["sample_trace_ids"] == SAMPLE_TRACE_IDS
             assert event_data["project_id"] == project.id
-            assert event_data["contexts"]["trace"]["trace_id"] == SAMPLE_TRACE_IDS[0]
+            assert event_data["contexts"]["trace"]["trace_id"] == SAMPLE_CALLS[0].trace_id
 
         # Sorted by severity descending: the not-caching group's uncached
         # tokens dwarf the thrash group's un-recouped cache writes.
         uncached_occurrence = call_args_list[0].kwargs["occurrence"]
         assert uncached_occurrence.issue_title == "Uncached LLM Prompts"
         assert uncached_occurrence.subtitle == (
-            "seer.code_review.pr_review_step.pr_review_task | "
-            "generate_content generate_structured | gemini-2.5-pro"
+            "PR Review | generate_content generate_structured | gemini-2.5-pro"
         )
-        assert uncached_occurrence.culprit == "seer.code_review.pr_review_step.pr_review_task"
+        assert uncached_occurrence.culprit == "PR Review"
         assert uncached_occurrence.fingerprint == [create_fingerprint(NOT_CACHING_STATS)]
         evidence = uncached_occurrence.evidence_data
         assert evidence["call_count"] == 169_000
@@ -264,7 +306,7 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         assert evidence["sum_cache_read_tokens"] == 40_868
         assert evidence["sum_cache_creation_tokens"] == 0
         assert evidence["contrast_model"] == "gemini-2.5-pro"
-        assert evidence["contrast_transaction"] == "seer.automation.agent.explorer_main_task"
+        assert evidence["contrast_agent_label"] == "Explorer"
         assert evidence["contrast_hit_rate"] == pytest.approx(0.855)
         anchor_evidence = [
             e for e in uncached_occurrence.evidence_display if e.name == "Healthy comparison"
@@ -276,17 +318,13 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         important_names = [e.name for e in uncached_occurrence.evidence_display if e.important]
         assert important_names == ["Cache hit rate"]
         uncached_event_data = call_args_list[0].kwargs["event_data"]
-        assert (
-            uncached_event_data["tags"]["transaction"]
-            == "seer.code_review.pr_review_step.pr_review_task"
-        )
+        assert uncached_event_data["tags"]["gen_ai.agent.name"] == "PR Review"
         assert uncached_event_data["tags"]["gen_ai.request.model"] == "gemini-2.5-pro"
 
         thrash_occurrence = call_args_list[1].kwargs["occurrence"]
         assert thrash_occurrence.issue_title == "LLM Cache Thrash"
         assert thrash_occurrence.subtitle == (
-            "/v1/automation/malicious-issue-detection/classify | "
-            "generate_content anthropic_generation | claude-sonnet-5"
+            "Malicious Issue Detection | generate_content anthropic_generation | claude-sonnet-5"
         )
         assert thrash_occurrence.fingerprint == [create_fingerprint(THRASH_STATS)]
         evidence = thrash_occurrence.evidence_data
@@ -318,6 +356,32 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
             for call in mock_produce.call_args_list
         ]
         assert outcomes == ["not_caching", "thrash"]
+
+    def test_emits_how_much_of_the_traffic_could_have_cached(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # The hit rate is read against every call, so how many of them had a
+        # warm cache to hit is what makes a low one a fault and not arithmetic.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [NOT_CACHING_STATS]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        assert occurrence.evidence_data["warm_call_count"] == 152_100
+        assert occurrence.evidence_data["cacheable_share"] == pytest.approx(0.9)
+        eligible_rows = [
+            evidence
+            for evidence in occurrence.evidence_display
+            if evidence.name == "Cache-eligible calls"
+        ]
+        assert [row.value for row in eligible_rows] == ["152,100 (90.00% of calls)"]
 
     def test_emits_the_window_it_measured(
         self,
@@ -367,7 +431,6 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
             }
             for sample in SAMPLE_CALLS
         ]
-        assert evidence["sample_trace_ids"] == SAMPLE_TRACE_IDS
 
     def test_emits_the_anchor_volume_alongside_its_hit_rate(
         self,
@@ -476,7 +539,7 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         first, second = mock_produce.call_args_list
         assert first.kwargs["occurrence"].fingerprint == second.kwargs["occurrence"].fingerprint
 
-    def test_subtitle_keeps_a_model_the_span_description_does_not_carry(
+    def test_subtitle_keeps_a_model_the_span_name_does_not_carry(
         self,
         mock_fetch_stats: MagicMock,
         mock_count_cache_attrs: MagicMock,
@@ -489,8 +552,8 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         mock_fetch_stats.return_value = [
             replace(
                 NOT_CACHING_STATS,
-                transaction="pr_review_task",
-                span_description="generate_content generate_structured",
+                agent_label="PR Review",
+                span_name="generate_content generate_structured",
                 model="gemini-2.5-pro",
             )
         ]
@@ -501,10 +564,10 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
 
         occurrence = mock_produce.call_args_list[0].kwargs["occurrence"]
         assert occurrence.subtitle == (
-            "pr_review_task | generate_content generate_structured | gemini-2.5-pro"
+            "PR Review | generate_content generate_structured | gemini-2.5-pro"
         )
 
-    def test_subtitle_does_not_repeat_a_model_the_span_description_already_carries(
+    def test_subtitle_does_not_repeat_a_model_the_span_name_already_carries(
         self,
         mock_fetch_stats: MagicMock,
         mock_count_cache_attrs: MagicMock,
@@ -518,8 +581,8 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         mock_fetch_stats.return_value = [
             replace(
                 NOT_CACHING_STATS,
-                transaction="pr_review_task",
-                span_description="chat claude-sonnet-5",
+                agent_label="PR Review",
+                span_name="chat claude-sonnet-5",
                 model="claude-sonnet-5",
             )
         ]
@@ -529,7 +592,98 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
             detect_llm_cache_issues_for_project(project.id)
 
         occurrence = mock_produce.call_args_list[0].kwargs["occurrence"]
-        assert occurrence.subtitle == "pr_review_task | chat claude-sonnet-5"
+        assert occurrence.subtitle == "PR Review | chat claude-sonnet-5"
+
+    def test_subtitle_does_not_repeat_an_agent_the_span_name_already_carries(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # Agent spans are named "<operation> <agent>", so for the call sites that
+        # do carry an agent name -- the ones worth naming -- stating it twice
+        # would spend the issue stream's width on a duplicate.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [
+            replace(
+                NOT_CACHING_STATS,
+                agent_label="Lightweight RCA",
+                span_name="invoke_agent Lightweight RCA",
+                model="gemini-3.1-flash-lite",
+            )
+        ]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args_list[0].kwargs["occurrence"]
+        assert occurrence.subtitle == "invoke_agent Lightweight RCA | gemini-3.1-flash-lite"
+
+    def test_evidence_states_a_fallback_label_is_not_an_agent_name(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # An operation name shown under an "Agent" heading reads as an agent
+        # someone named, and sends the reader looking for code that isn't there.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [
+            replace(
+                NOT_CACHING_STATS,
+                agent_label="generate_content",
+                agent_label_source=AgentLabelSource.OPERATION_NAME,
+            )
+        ]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args_list[0].kwargs["occurrence"]
+        assert occurrence.evidence_data["agent_label_source"] == "gen_ai.operation.name"
+        assert [
+            evidence.value
+            for evidence in occurrence.evidence_display
+            if evidence.name == "Operation (no agent name)"
+        ] == ["generate_content"]
+        assert occurrence.evidence_data["agent_label"] == "generate_content"
+        event_data = mock_produce.call_args_list[0].kwargs["event_data"]
+        assert event_data["tags"] == {
+            "gen_ai.operation.name": "generate_content",
+            "gen_ai.request.model": "gemini-2.5-pro",
+        }
+
+    def test_fingerprints_distinguish_an_agent_from_an_operation_of_the_same_name(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # Nothing stops an agent being named after the operation it runs. The
+        # spans that carry no agent name are still a different call site.
+        named = replace(NOT_CACHING_STATS, agent_label="generate_content")
+        unnamed = replace(
+            named,
+            agent_label_source=AgentLabelSource.OPERATION_NAME,
+        )
+        assert create_fingerprint(named) != create_fingerprint(unnamed)
+
+        project = self.create_project()
+        mock_fetch_stats.return_value = [named, unnamed]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        fingerprints = {
+            tuple(call.kwargs["occurrence"].fingerprint) for call in mock_produce.call_args_list
+        }
+        assert len(fingerprints) == 2
 
     def test_fingerprints_distinguish_call_sites_that_share_a_delimiter(
         self,
@@ -538,11 +692,11 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         mock_fetch_traces: MagicMock,
         mock_produce: MagicMock,
     ) -> None:
-        # Hyphens are ordinary characters in a transaction and in a span
-        # description, so two distinct call sites can agree on their
-        # concatenation. They must still be two issues.
-        first = replace(NOT_CACHING_STATS, transaction="chat", span_description="stream-tokens")
-        second = replace(NOT_CACHING_STATS, transaction="chat-stream", span_description="tokens")
+        # Hyphens are ordinary characters in an agent name and in a span name,
+        # so two distinct call sites can agree on their concatenation. They must
+        # still be two issues.
+        first = replace(NOT_CACHING_STATS, agent_label="chat", span_name="stream-tokens")
+        second = replace(NOT_CACHING_STATS, agent_label="chat-stream", span_name="tokens")
         assert create_fingerprint(first) != create_fingerprint(second)
 
         project = self.create_project()
@@ -569,10 +723,10 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         # nothing reads, leaving the new candidates unresolvable.
         project = self.create_project()
         open_stats = [
-            replace(GAP_STATS, transaction=f"open-task-{i}")
+            replace(GAP_STATS, agent_label=f"open-agent-{i}")
             for i in range(MAX_PRESENCE_PROBES_PER_PROJECT)
         ]
-        new_stats = [replace(GAP_STATS, transaction="new-task")]
+        new_stats = [replace(GAP_STATS, agent_label="new-agent")]
         mock_fetch_stats.return_value = open_stats + new_stats
         mock_fetch_traces.return_value = SAMPLE_CALLS
         mock_count_cache_attrs.return_value = 1_000
@@ -783,7 +937,7 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
     ) -> None:
         project = self.create_project()
         mock_fetch_stats.return_value = [
-            replace(NOT_CACHING_STATS, transaction=f"task-{i}")
+            replace(NOT_CACHING_STATS, agent_label=f"agent-{i}")
             for i in range(FINDINGS_PER_PROJECT_LIMIT + 2)
         ]
         mock_fetch_traces.return_value = SAMPLE_CALLS
@@ -805,11 +959,11 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         # by dedupe rejects.
         project = self.create_project()
         open_stats = [
-            replace(NOT_CACHING_STATS, transaction=f"open-task-{i}")
+            replace(NOT_CACHING_STATS, agent_label=f"open-agent-{i}")
             for i in range(FINDINGS_PER_PROJECT_LIMIT)
         ]
         new_stats = [
-            replace(NOT_CACHING_STATS, transaction=f"new-task-{i}")
+            replace(NOT_CACHING_STATS, agent_label=f"new-agent-{i}")
             for i in range(FINDINGS_PER_PROJECT_LIMIT)
         ]
         mock_fetch_stats.return_value = open_stats + new_stats
@@ -827,10 +981,11 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
             detect_llm_cache_issues_for_project(project.id)
 
         assert mock_produce.call_count == FINDINGS_PER_PROJECT_LIMIT
-        produced_transactions = {
-            call.kwargs["event_data"]["tags"]["transaction"] for call in mock_produce.call_args_list
+        produced_agents = {
+            call.kwargs["event_data"]["tags"]["gen_ai.agent.name"]
+            for call in mock_produce.call_args_list
         }
-        assert produced_transactions == {stats.transaction for stats in new_stats}
+        assert produced_agents == {stats.agent_label for stats in new_stats}
 
     def test_caps_presence_probes_per_project(
         self,
@@ -843,7 +998,7 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
         # once the probe budget is spent, the rest resolve UNKNOWN unqueried.
         project = self.create_project()
         mock_fetch_stats.return_value = [
-            replace(GAP_STATS, transaction=f"task-{i}")
+            replace(GAP_STATS, agent_label=f"agent-{i}")
             for i in range(MAX_PRESENCE_PROBES_PER_PROJECT + 5)
         ]
         mock_count_cache_attrs.return_value = 0
@@ -853,6 +1008,165 @@ class DetectLLMCacheIssuesForProjectTest(TestCase):
 
         assert mock_count_cache_attrs.call_count == MAX_PRESENCE_PROBES_PER_PROJECT
         assert not mock_fetch_traces.called
+        assert not mock_produce.called
+
+    def test_does_not_file_a_call_site_whose_calls_arrive_too_far_apart(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # Calls arriving alone meet a cold cache every time, so the low hit rate
+        # is arithmetic and there is nothing to file. Settling that first also
+        # spares the call site an instrumentation-gap probe it would otherwise
+        # have earned by reporting no cache attributes at all.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [GAP_STATS]
+        self.mock_fetch_warmth.side_effect = lambda project, stats, window: CallSiteWarmth(
+            total_call_count=stats.call_count, warm_call_count=stats.call_count * 0.1
+        )
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        assert self.mock_fetch_warmth.call_count == 1
+        assert not mock_count_cache_attrs.called
+        assert not mock_produce.called
+
+    def test_says_where_the_sampled_prompts_stop_agreeing(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        project = self.create_project()
+        mock_fetch_stats.return_value = [NOT_CACHING_STATS]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+        self.mock_fetch_prompts.return_value = DIVERGING_PROMPTS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        evidence = occurrence.evidence_data
+        assert evidence["prompt_sample_count"] == 2
+        assert evidence["prompt_divergence_kind"] == "iso_timestamp"
+        assert evidence["prompt_shortest_chars"] == len(DIVERGING_PROMPTS[0])
+        assert evidence["prompt_stable_block_chars"] > evidence["prompt_common_prefix_chars"]
+        assert evidence["prompt_template_misordered"] is True
+
+        rows = {row.name: row.value for row in occurrence.evidence_display}
+        assert rows["Prompts first differ at"] == "an ISO-8601 timestamp"
+        assert "2 sampled prompts" in rows["Shared prompt prefix"]
+        assert rows["Identical block after it"].endswith("chars")
+        # The diagnosis is context, never the headline the integrations render.
+        assert [row.name for row in occurrence.evidence_display if row.important] == [
+            "Cache hit rate"
+        ]
+
+    def test_does_not_name_a_divergence_it_could_not_recognise(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # An unrecognised divergence is the residual of a handful of patterns, not
+        # a finding: naming it would read as "not an id or a timestamp", which is
+        # more than failing to match five regexes establishes. The lengths are
+        # still worth reporting.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [NOT_CACHING_STATS]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+        self.mock_fetch_prompts.return_value = [
+            f'[{{"role": "system", "content": "Summarize the incident. {STABLE_PROMPT_BODY}"}}]',
+            f'[{{"role": "system", "content": "Summarize the outage. {STABLE_PROMPT_BODY}"}}]',
+        ]
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        assert occurrence.evidence_data["prompt_divergence_kind"] == "other"
+
+        rows = {row.name: row.value for row in occurrence.evidence_display}
+        assert "Prompts first differ at" not in rows
+        assert "2 sampled prompts" in rows["Shared prompt prefix"]
+
+    def test_leaves_the_prompt_diagnosis_off_when_no_prompt_text_was_sent(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # Sending prompts is opt-in and mostly off, so this is the ordinary path:
+        # the finding is filed with the evidence it does have.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [NOT_CACHING_STATS]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        occurrence = mock_produce.call_args.kwargs["occurrence"]
+        assert "prompt_divergence_kind" not in occurrence.evidence_data
+        assert occurrence.evidence_data["hit_rate"] == pytest.approx(0.000088, rel=1e-2)
+        assert not [
+            row for row in occurrence.evidence_display if row.name.startswith("Shared prompt")
+        ]
+
+    def test_diagnoses_every_finding_it_files(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # The filing loop is already bounded by the findings cap, so the probe
+        # needs no budget of its own and no finding is filed undiagnosed.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [
+            replace(NOT_CACHING_STATS, agent_label=f"agent-{index}")
+            for index in range(FINDINGS_PER_PROJECT_LIMIT)
+        ]
+        mock_fetch_traces.return_value = SAMPLE_CALLS
+        self.mock_fetch_prompts.return_value = DIVERGING_PROMPTS
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        assert self.mock_fetch_prompts.call_count == FINDINGS_PER_PROJECT_LIMIT
+        assert mock_produce.call_count == FINDINGS_PER_PROJECT_LIMIT
+        assert all(
+            "prompt_divergence_kind" in call.kwargs["occurrence"].evidence_data
+            for call in mock_produce.call_args_list
+        )
+
+    def test_bounds_the_warmth_probes_it_spends(
+        self,
+        mock_fetch_stats: MagicMock,
+        mock_count_cache_attrs: MagicMock,
+        mock_fetch_traces: MagicMock,
+        mock_produce: MagicMock,
+    ) -> None:
+        # Every candidate is measured, so a project with more of them than the
+        # budget leaves the rest unmeasured rather than running unbounded.
+        project = self.create_project()
+        mock_fetch_stats.return_value = [
+            replace(NOT_CACHING_STATS, agent_label=f"agent-{i}")
+            for i in range(MAX_WARMTH_PROBES_PER_PROJECT + 5)
+        ]
+        self.mock_fetch_warmth.side_effect = lambda project, stats, window: CallSiteWarmth(
+            total_call_count=stats.call_count, warm_call_count=stats.call_count * 0.1
+        )
+
+        with self.enabled_features():
+            detect_llm_cache_issues_for_project(project.id)
+
+        assert self.mock_fetch_warmth.call_count == MAX_WARMTH_PROBES_PER_PROJECT
         assert not mock_produce.called
 
     def test_skips_when_detection_feature_disabled(

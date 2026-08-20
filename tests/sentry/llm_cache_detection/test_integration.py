@@ -7,16 +7,24 @@ that fail silently as "no findings" rather than as an error.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from sentry.issues.grouptype import LLMCacheUsageGroupType
-from sentry.llm_cache_detection.detection import CallSiteStats, DetectionWindow
+from sentry.llm_cache_detection.detection import (
+    AgentLabelSource,
+    CallSiteStats,
+    DetectionWindow,
+)
 from sentry.llm_cache_detection.query import (
+    PROMPT_SAMPLES_LIMIT,
     count_spans_with_cache_attributes,
     fetch_call_site_stats,
+    fetch_call_site_warmth,
     fetch_sample_calls,
+    fetch_sample_prompts,
 )
 from sentry.models.project import Project
 from sentry.tasks.llm_cache_issue_detection import (
@@ -35,6 +43,9 @@ INGEST_FEATURE = LLMCacheUsageGroupType.build_ingest_feature_name()
 INPUT_TOKENS = 2_000
 CALLS_PER_CALL_SITE = 6
 
+# Synthetic, invented for the test. Real prompt text never goes in a fixture.
+PROMPT = '[{"role": "system", "content": "Rank the rows and explain the ranking."}]'
+
 CLAUDE = "claude-sonnet-4"
 # Gemini reports cache attributes only when positive, which is what lets a call
 # site be flagged without the instrumentation-gap probe.
@@ -51,21 +62,29 @@ class LLMCacheDetectionIntegrationTest(TestCase, SnubaTestCase, SpanTestCase):
         self,
         *,
         transaction: str = "/chat",
-        description: str = "generate_content claude",
+        span_name: str = "generate_content claude",
+        agent_name: str | None = None,
         model: str = CLAUDE,
         input_tokens: int = INPUT_TOKENS,
         cache_read_tokens: int | None = None,
         cache_creation_tokens: int | None = None,
         op: str = "gen_ai.chat",
         operation_type: str | None = "ai_client",
-        operation_name: str | None = "chat",
+        operation_name: str | None = "generate_content",
         project: Project | None = None,
         deprecated_attribute_names: bool = False,
+        prompt: str | None = None,
+        start_ts: datetime | None = None,
     ) -> dict[str, Any]:
         """Build a gen-AI call span. Omitted token kwargs are left off the span entirely.
 
         ``gen_ai.operation.type`` is normally added during ingestion from the op;
         these spans are written straight to EAP, so it is set explicitly here.
+        The name is written to the description as well, which is how gen-AI call
+        spans arrive in practice.
+
+        ``agent_name`` defaults to absent: plenty of SDK paths never emit one,
+        and that is the case the operation-name fallback exists for.
         """
         read_attribute, creation_attribute = (
             ("gen_ai.usage.input_tokens.cached", "gen_ai.usage.input_tokens.cache_write")
@@ -83,19 +102,26 @@ class LLMCacheDetectionIntegrationTest(TestCase, SnubaTestCase, SpanTestCase):
             data["gen_ai.operation.type"] = operation_type
         if operation_name is not None:
             data["gen_ai.operation.name"] = operation_name
+        if agent_name is not None:
+            data["gen_ai.agent.name"] = agent_name
         if cache_read_tokens is not None:
             data[read_attribute] = cache_read_tokens
         if cache_creation_tokens is not None:
             data[creation_attribute] = cache_creation_tokens
+        if prompt is not None:
+            prompt_attribute = (
+                "gen_ai.request.messages" if deprecated_attribute_names else "gen_ai.input.messages"
+            )
+            data[prompt_attribute] = prompt
 
         return self.create_span(
             project=project or self.project,
             extra_data={
-                "description": description,
-                "sentry_tags": {"op": op, "transaction": transaction},
+                "description": span_name,
+                "sentry_tags": {"op": op, "transaction": transaction, "name": span_name},
                 "data": data,
             },
-            start_ts=self.ten_mins_ago,
+            start_ts=start_ts or self.ten_mins_ago,
         )
 
     def store_call_site(self, *, count: int = CALLS_PER_CALL_SITE, **kwargs: Any) -> None:
@@ -108,17 +134,67 @@ class LLMCacheDetectionIntegrationTest(TestCase, SnubaTestCase, SpanTestCase):
 
 
 class FetchCallSiteStatsTest(LLMCacheDetectionIntegrationTest):
+    def test_separates_two_agents_sharing_a_span_name_and_model(self) -> None:
+        # The span name is the SDK wrapper both agents call through. Keying on it
+        # alone would average a broken call site into a healthy one and report
+        # neither.
+        self.store_call_site(
+            agent_name="Explorer",
+            span_name="generate_content gemini",
+            model=GEMINI,
+            cache_read_tokens=1_800,
+        )
+        self.store_call_site(
+            agent_name="PR Review",
+            span_name="generate_content gemini",
+            model=GEMINI,
+            cache_read_tokens=0,
+        )
+
+        by_agent = {
+            entry.agent_label: entry for entry in fetch_call_site_stats(self.project, self.window)
+        }
+
+        assert set(by_agent) == {"Explorer", "PR Review"}
+        assert by_agent["Explorer"].hit_rate == 0.9
+        assert by_agent["PR Review"].hit_rate == 0
+
+    def test_keeps_spans_without_an_agent_name_as_their_own_call_site(self) -> None:
+        # One (span.name, model) pair holding both named and unnamed spans is
+        # what makes the fallback a per-span decision: merging the unnamed ones
+        # into their named sibling would credit an agent with calls it never made.
+        self.store_call_site(
+            agent_name="Explorer",
+            span_name="generate_content gemini",
+            model=GEMINI,
+            cache_read_tokens=1_800,
+        )
+        self.store_call_site(
+            span_name="generate_content gemini",
+            operation_name="generate_content",
+            model=GEMINI,
+            cache_read_tokens=0,
+        )
+
+        stats = fetch_call_site_stats(self.project, self.window)
+
+        assert {(entry.agent_label, entry.agent_label_source) for entry in stats} == {
+            ("Explorer", AgentLabelSource.AGENT_NAME),
+            ("generate_content", AgentLabelSource.OPERATION_NAME),
+        }
+        assert sum(entry.call_count for entry in stats) == 2 * CALLS_PER_CALL_SITE
+
     def test_aggregates_token_sums_per_call_site(self) -> None:
         self.store_call_site(
-            transaction="/chat",
-            description="generate_content claude",
+            agent_name="Chat",
+            span_name="generate_content claude",
             model=CLAUDE,
             cache_read_tokens=0,
             cache_creation_tokens=0,
         )
         self.store_call_site(
-            transaction="/summarize",
-            description="generate_content gemini",
+            agent_name="Summarizer",
+            span_name="generate_content gemini",
             model=GEMINI,
             input_tokens=4_000,
             cache_read_tokens=3_000,
@@ -127,8 +203,9 @@ class FetchCallSiteStatsTest(LLMCacheDetectionIntegrationTest):
         stats = fetch_call_site_stats(self.project, self.window)
 
         uncached = self.stats_for(stats, CLAUDE)
-        assert uncached.transaction == "/chat"
-        assert uncached.span_description == "generate_content claude"
+        assert uncached.agent_label == "Chat"
+        assert uncached.agent_label_source is AgentLabelSource.AGENT_NAME
+        assert uncached.span_name == "generate_content claude"
         assert uncached.call_count == CALLS_PER_CALL_SITE
         assert uncached.sum_input_tokens == INPUT_TOKENS * CALLS_PER_CALL_SITE
         assert uncached.sum_cache_read_tokens == 0
@@ -137,7 +214,7 @@ class FetchCallSiteStatsTest(LLMCacheDetectionIntegrationTest):
         assert uncached.hit_rate == 0
 
         cached = self.stats_for(stats, GEMINI)
-        assert cached.transaction == "/summarize"
+        assert cached.agent_label == "Summarizer"
         assert cached.sum_input_tokens == 4_000 * CALLS_PER_CALL_SITE
         assert cached.sum_cache_read_tokens == 3_000 * CALLS_PER_CALL_SITE
         assert cached.hit_rate == 0.75
@@ -190,7 +267,6 @@ class FetchCallSiteStatsTest(LLMCacheDetectionIntegrationTest):
                 op=op,
                 operation_name=operation_name,
                 model=f"model-{index}",
-                transaction=f"/call-{index}",
                 cache_read_tokens=0,
                 cache_creation_tokens=0,
             )
@@ -244,6 +320,75 @@ class FetchCallSiteStatsTest(LLMCacheDetectionIntegrationTest):
             == CALLS_PER_CALL_SITE
         )
 
+    def test_measures_how_many_calls_met_a_warm_cache(self) -> None:
+        # Every call at one moment: the first meets a cold cache, the rest a
+        # cache the calls before them just filled.
+        self.store_call_site(agent_name="Explorer", model=CLAUDE, cache_read_tokens=0)
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+        warmth = fetch_call_site_warmth(self.project, stats, self.window)
+
+        assert warmth is not None
+        assert warmth.total_call_count == CALLS_PER_CALL_SITE
+        assert warmth.warm_call_count == CALLS_PER_CALL_SITE - 1
+
+    def test_counts_calls_spaced_wider_than_the_cache_ttl_as_cold(self) -> None:
+        # An hour between calls outlives any prompt cache, so no volume of them
+        # adds up to a call site that can cache.
+        self.store_spans(
+            [
+                self.gen_ai_span(
+                    agent_name="Explorer",
+                    model=CLAUDE,
+                    cache_read_tokens=0,
+                    start_ts=before_now(hours=hour + 1),
+                )
+                for hour in range(CALLS_PER_CALL_SITE)
+            ]
+        )
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+        warmth = fetch_call_site_warmth(self.project, stats, self.window)
+
+        assert warmth is not None
+        assert warmth.total_call_count == CALLS_PER_CALL_SITE
+        assert warmth.warm_call_count == 0
+
+    def test_measures_warmth_for_a_call_site_named_after_its_operation(self) -> None:
+        # Spans carrying no agent name are a call site of their own, and the
+        # query that measures them has to select them by that same absence.
+        self.store_call_site(model=CLAUDE, operation_name="generate_content", cache_read_tokens=0)
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+        warmth = fetch_call_site_warmth(self.project, stats, self.window)
+
+        assert stats.agent_label_source is AgentLabelSource.OPERATION_NAME
+        assert warmth is not None
+        assert warmth.warm_call_count == CALLS_PER_CALL_SITE - 1
+
+    def test_reads_warmth_across_an_agents_operation_names(self) -> None:
+        # An agent reporting two operation names is still one call site, so both
+        # calls belong to the same bucket -- a cold call followed by a warm one,
+        # not two cold starts.
+        self.store_spans(
+            [
+                self.gen_ai_span(
+                    agent_name="Explorer",
+                    operation_name=operation_name,
+                    model=CLAUDE,
+                    cache_read_tokens=0,
+                )
+                for operation_name in ("chat", "generate_content")
+            ]
+        )
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+        warmth = fetch_call_site_warmth(self.project, stats, self.window)
+
+        assert warmth is not None
+        assert warmth.total_call_count == 2
+        assert warmth.warm_call_count == 1
+
     def test_excludes_other_projects(self) -> None:
         other_project = self.create_project()
         self.store_call_site(model=CLAUDE, cache_read_tokens=0, cache_creation_tokens=0)
@@ -283,26 +428,46 @@ class CachePresenceProbeTest(LLMCacheDetectionIntegrationTest):
         assert count_spans_with_cache_attributes(self.project, stats, self.window) == 0
 
     def test_scopes_the_probe_to_its_own_call_site(self) -> None:
-        # Both call sites share a model and transaction, so the description is
-        # the only term that separates them: unescaped, the literal asterisk
-        # degrades it to a wildcard that also swallows the sibling call site.
-        self.store_call_site(
-            description="generate_content */chat", model=CLAUDE, cache_read_tokens=0
-        )
-        self.store_call_site(
-            description="generate_content x/chat", model=CLAUDE, cache_read_tokens=0
-        )
+        # Both call sites share a model and an agent, so the span name is the
+        # only term that separates them: unescaped, the literal asterisk degrades
+        # it to a wildcard that also swallows the sibling call site.
+        self.store_call_site(span_name="generate_content */chat", model=CLAUDE, cache_read_tokens=0)
+        self.store_call_site(span_name="generate_content x/chat", model=CLAUDE, cache_read_tokens=0)
 
         stats = next(
             entry
             for entry in fetch_call_site_stats(self.project, self.window)
-            if entry.span_description == "generate_content */chat"
+            if entry.span_name == "generate_content */chat"
         )
 
         assert (
             count_spans_with_cache_attributes(self.project, stats, self.window)
             == CALLS_PER_CALL_SITE
         )
+
+    def test_scopes_the_probe_to_spans_that_carry_no_agent_name(self) -> None:
+        # A fallback label covers exactly the spans without an agent name. The
+        # named sibling here does report cache attributes, so a filter missing
+        # the absence term would count them and call the gap instrumented.
+        self.store_call_site(
+            agent_name="Explorer",
+            span_name="generate_content claude",
+            model=CLAUDE,
+            cache_read_tokens=0,
+        )
+        self.store_call_site(
+            span_name="generate_content claude",
+            operation_name="generate_content",
+            model=CLAUDE,
+        )
+
+        unnamed = next(
+            entry
+            for entry in fetch_call_site_stats(self.project, self.window)
+            if entry.agent_label_source is AgentLabelSource.OPERATION_NAME
+        )
+
+        assert count_spans_with_cache_attributes(self.project, unnamed, self.window) == 0
 
 
 class FetchSampleCallsTest(LLMCacheDetectionIntegrationTest):
@@ -343,13 +508,74 @@ class FetchSampleCallsTest(LLMCacheDetectionIntegrationTest):
         assert [sample.trace_id for sample in samples] == [trace_id]
 
 
-@patch("sentry.llm_cache_detection.detection.MIN_CALLS_PER_WINDOW", CALLS_PER_CALL_SITE)
+class FetchSamplePromptsTest(LLMCacheDetectionIntegrationTest):
+    def test_returns_nothing_when_the_spans_carry_no_prompt_text(self) -> None:
+        # Sending prompts is opt-in, so this is the ordinary shape of the data.
+        self.store_call_site(model=CLAUDE, cache_read_tokens=0)
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+
+        assert fetch_sample_prompts(self.project, stats, self.window) == []
+
+    def test_returns_the_prompt_text_of_the_call_site(self) -> None:
+        self.store_call_site(model=CLAUDE, cache_read_tokens=0, prompt=PROMPT)
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+
+        prompts = fetch_sample_prompts(self.project, stats, self.window)
+
+        assert prompts == [PROMPT] * PROMPT_SAMPLES_LIMIT
+
+    def test_reads_the_deprecated_prompt_attribute(self) -> None:
+        # SDKs are part-way through the move off `gen_ai.request.messages`, so a
+        # call site writing the old name still has to be readable.
+        self.store_call_site(
+            model=CLAUDE, cache_read_tokens=0, prompt=PROMPT, deprecated_attribute_names=True
+        )
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+
+        prompts = fetch_sample_prompts(self.project, stats, self.window)
+
+        assert prompts == [PROMPT] * PROMPT_SAMPLES_LIMIT
+
+    def test_returns_one_prompt_per_trace(self) -> None:
+        # Repeat calls inside one trace are one invocation's worth of evidence,
+        # and comparing a prompt against itself would report a false agreement.
+        trace_id = uuid4().hex
+        self.store_spans(
+            [
+                self.gen_ai_span(model=CLAUDE, cache_read_tokens=0, prompt=PROMPT)
+                | {"trace_id": trace_id}
+                for _ in range(CALLS_PER_CALL_SITE)
+            ]
+        )
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+
+        assert fetch_sample_prompts(self.project, stats, self.window) == [PROMPT]
+
+    def test_scopes_the_prompts_to_their_own_call_site(self) -> None:
+        other_prompt = '[{"role": "system", "content": "Draft a release note."}]'
+        self.store_call_site(model=CLAUDE, cache_read_tokens=0, prompt=PROMPT)
+        self.store_call_site(model=GEMINI, span_name="generate_content gemini", prompt=other_prompt)
+
+        stats = self.stats_for(fetch_call_site_stats(self.project, self.window), CLAUDE)
+
+        prompts = fetch_sample_prompts(self.project, stats, self.window)
+
+        assert prompts == [PROMPT] * PROMPT_SAMPLES_LIMIT
+
+
+# Each seeded call site is a handful of spans; which volumes the eligibility
+# floors let through is settled in the detection tests.
+@patch("sentry.llm_cache_detection.detection.MIN_CALLS_FOR_CONFIDENCE", 1)
 @patch("sentry.llm_cache_detection.issue_platform_adapter.produce_occurrence_to_kafka")
 class DetectLLMCacheIssuesTest(LLMCacheDetectionIntegrationTest):
     def test_flags_a_call_site_that_never_caches(self, mock_produce: MagicMock) -> None:
         self.store_call_site(
-            transaction="/chat",
-            description="generate_content gemini",
+            agent_name="Summarizer",
+            span_name="generate_content gemini",
             model=GEMINI,
         )
 
@@ -360,8 +586,8 @@ class DetectLLMCacheIssuesTest(LLMCacheDetectionIntegrationTest):
         occurrence = mock_produce.call_args.kwargs["occurrence"]
         assert occurrence.type == LLMCacheUsageGroupType
         assert occurrence.issue_title == "Uncached LLM Prompts"
-        assert occurrence.culprit == "/chat"
-        assert occurrence.subtitle == f"/chat | generate_content gemini | {GEMINI}"
+        assert occurrence.culprit == "Summarizer"
+        assert occurrence.subtitle == f"Summarizer | generate_content gemini | {GEMINI}"
 
         evidence = occurrence.evidence_data
         assert evidence["model"] == GEMINI
@@ -369,19 +595,21 @@ class DetectLLMCacheIssuesTest(LLMCacheDetectionIntegrationTest):
         assert evidence["hit_rate"] == 0
         assert evidence["sum_input_tokens"] == INPUT_TOKENS * CALLS_PER_CALL_SITE
         assert evidence["uncached_tokens"] == INPUT_TOKENS * CALLS_PER_CALL_SITE
-        assert evidence["sample_trace_ids"]
+        assert evidence["sample_traces"]
 
         event_data = mock_produce.call_args.kwargs["event_data"]
         assert event_data["project_id"] == self.project.id
-        assert event_data["tags"]["transaction"] == "/chat"
-        assert event_data["contexts"]["trace"]["trace_id"] == evidence["sample_trace_ids"][0]
+        assert event_data["tags"]["gen_ai.agent.name"] == "Summarizer"
+        assert (
+            event_data["contexts"]["trace"]["trace_id"] == evidence["sample_traces"][0]["trace_id"]
+        )
 
     def test_flags_a_call_site_that_thrashes_its_cache(self, mock_produce: MagicMock) -> None:
         # Writes dominate reads: the call site pays the cache-write premium on
         # nearly every call without collecting the reads back.
         self.store_call_site(
-            transaction="/agent",
-            description="generate_content claude",
+            agent_name="Malicious Issue Detection",
+            span_name="generate_content claude",
             model=CLAUDE,
             cache_read_tokens=100,
             cache_creation_tokens=1_500,
@@ -415,15 +643,47 @@ class DetectLLMCacheIssuesTest(LLMCacheDetectionIntegrationTest):
 
         assert not mock_produce.called
 
+    def test_diagnoses_where_the_sampled_prompts_stop_agreeing(
+        self, mock_produce: MagicMock
+    ) -> None:
+        # Two invocations of one call site whose template puts a timestamp in
+        # front of everything stable, so nothing the provider could cache is
+        # ever in the same place twice.
+        stable_body = "Rank the rows and explain the ranking.\n" * 120
+        self.store_spans(
+            [
+                self.gen_ai_span(
+                    model=GEMINI,
+                    span_name="generate_content gemini",
+                    prompt=f'[{{"role": "system", "content": "As of {moment}. {stable_body}"}}]',
+                )
+                for moment in ("2026-08-19T10:15:00Z", "2026-08-19T11:47:31Z")
+                for _ in range(2)
+            ]
+        )
+
+        with self.feature({DETECTION_FEATURE: True, INGEST_FEATURE: True}):
+            detect_llm_cache_issues_for_project(self.project.id)
+
+        assert mock_produce.call_count == 1
+        evidence = mock_produce.call_args.kwargs["occurrence"].evidence_data
+        assert evidence["prompt_sample_count"] == PROMPT_SAMPLES_LIMIT
+        assert evidence["prompt_divergence_kind"] == "iso_timestamp"
+        # A floor, not the exact size: the block is aligned in whole pieces, so
+        # the one straddling the divergence is dropped rather than half-counted.
+        assert evidence["prompt_stable_block_chars"] >= len(stable_body) * 0.9
+        assert evidence["prompt_template_misordered"] is True
+        assert evidence["prompt_template_misordered"] is True
+
     def test_attaches_a_healthy_same_model_call_site_as_contrast(
         self, mock_produce: MagicMock
     ) -> None:
         self.store_call_site(
-            transaction="/chat", description="generate_content gemini", model=GEMINI
+            agent_name="PR Review", span_name="generate_content gemini", model=GEMINI
         )
         self.store_call_site(
-            transaction="/summarize",
-            description="generate_content gemini",
+            agent_name="Explorer",
+            span_name="generate_content gemini",
             model=GEMINI,
             cache_read_tokens=1_800,
         )
@@ -433,9 +693,55 @@ class DetectLLMCacheIssuesTest(LLMCacheDetectionIntegrationTest):
 
         assert mock_produce.call_count == 1
         evidence = mock_produce.call_args.kwargs["occurrence"].evidence_data
-        assert evidence["transaction"] == "/chat"
-        assert evidence["contrast_transaction"] == "/summarize"
+        assert evidence["agent_label"] == "PR Review"
+        assert evidence["contrast_agent_label"] == "Explorer"
         assert evidence["contrast_hit_rate"] == 0.9
+
+    def test_files_one_issue_per_agent_behind_a_shared_span_name(
+        self, mock_produce: MagicMock
+    ) -> None:
+        # Two agents, one SDK wrapper, both caching badly but not equally. Keyed
+        # on the wrapper they would be one issue naming code neither owns.
+        self.store_call_site(
+            agent_name="Explorer", span_name="generate_content gemini", model=GEMINI
+        )
+        self.store_call_site(
+            agent_name="PR Review",
+            span_name="generate_content gemini",
+            model=GEMINI,
+            cache_read_tokens=50,
+        )
+
+        with self.feature({DETECTION_FEATURE: True, INGEST_FEATURE: True}):
+            detect_llm_cache_issues_for_project(self.project.id)
+
+        assert mock_produce.call_count == 2
+        occurrences = [call.kwargs["occurrence"] for call in mock_produce.call_args_list]
+        assert {occurrence.subtitle for occurrence in occurrences} == {
+            f"Explorer | generate_content gemini | {GEMINI}",
+            f"PR Review | generate_content gemini | {GEMINI}",
+        }
+        assert len({tuple(occurrence.fingerprint) for occurrence in occurrences}) == 2
+
+    def test_files_one_issue_per_label_when_only_some_spans_name_an_agent(
+        self, mock_produce: MagicMock
+    ) -> None:
+        self.store_call_site(
+            agent_name="Explorer", span_name="generate_content gemini", model=GEMINI
+        )
+        self.store_call_site(
+            span_name="generate_content gemini", operation_name="generate_content", model=GEMINI
+        )
+
+        with self.feature({DETECTION_FEATURE: True, INGEST_FEATURE: True}):
+            detect_llm_cache_issues_for_project(self.project.id)
+
+        assert mock_produce.call_count == 2
+        evidence = [call.kwargs["occurrence"].evidence_data for call in mock_produce.call_args_list]
+        assert {(entry["agent_label"], entry["agent_label_source"]) for entry in evidence} == {
+            ("Explorer", "gen_ai.agent.name"),
+            ("generate_content", "gen_ai.operation.name"),
+        }
 
     def test_fan_out_reaches_a_project_that_sent_gen_ai_spans(
         self, mock_produce: MagicMock

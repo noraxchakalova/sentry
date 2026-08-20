@@ -13,10 +13,14 @@ from sentry.issues.issue_occurrence import IssueEvidence, IssueOccurrence
 from sentry.issues.producer import PayloadType, produce_occurrence_to_kafka
 from sentry.llm_cache_detection.detection import (
     DETECTION_WINDOW_DAYS,
+    AgentLabelSource,
     CacheFinding,
     CacheOutcome,
     CallSiteStats,
+    CallSiteWarmth,
     DetectionWindow,
+    DivergenceKind,
+    PromptDivergence,
 )
 from sentry.llm_cache_detection.pricing import SavingsEstimate
 from sentry.llm_cache_detection.query import SampleCall
@@ -30,6 +34,28 @@ FINDING_TITLES: dict[CacheOutcome, str] = {
     CacheOutcome.THRASH: "LLM Cache Thrash",
 }
 
+# The row is named after where the label came from rather than carrying a
+# qualifier in its value: an "Agent" row that is really an operation name reads
+# as a mislabelled agent, and the distinction matters for finding the code.
+AGENT_LABEL_EVIDENCE_NAMES: dict[AgentLabelSource, str] = {
+    AgentLabelSource.AGENT_NAME: "Agent",
+    AgentLabelSource.OPERATION_NAME: "Operation (no agent name)",
+}
+
+# Reads as the tail of "the prompts first differ at ...", and doubles as the rule
+# for whether that row is worth showing at all. `NONE` and `OTHER` are absent
+# deliberately: one has no first difference to name, and the other is the
+# residual of a handful of patterns rather than a finding. Naming it would claim
+# the divergence is not an id or a timestamp, when all that is known is that five
+# regexes did not match near it.
+DIVERGENCE_KIND_DESCRIPTIONS: dict[DivergenceKind, str] = {
+    DivergenceKind.ISO_TIMESTAMP: "an ISO-8601 timestamp",
+    DivergenceKind.EPOCH_TIMESTAMP: "a Unix timestamp",
+    DivergenceKind.UUID: "a UUID",
+    DivergenceKind.IDENTIFIER: "a request or trace id",
+    DivergenceKind.COUNTER: "a changing number",
+}
+
 # Versioned so grouping can change later without merging into existing issues.
 FINGERPRINT_VERSION = "v1"
 
@@ -40,13 +66,23 @@ def create_fingerprint(stats: CallSiteStats) -> str:
     The outcome is deliberately excluded: the two outcomes are alternative
     readings of the same call site, so including it would open a second issue
     whenever one shifted and orphan the first, which never auto-resolves.
+
+    The label's source is included because it distinguishes call sites rather
+    than describing one: without it, an agent named after an operation would
+    share an issue with the spans that have no agent name at all.
     """
     # The parts are arbitrary strings off a span, so they are length-prefixed
-    # rather than joined on a delimiter: any delimiter can occur inside a
-    # transaction or a span description, which would let two distinct call sites
-    # hash alike and share one issue.
+    # rather than joined on a delimiter: any delimiter can occur inside an agent
+    # name or a span name, which would let two distinct call sites hash alike
+    # and share one issue.
     call_site = "".join(
-        f"{len(part)}:{part}" for part in (stats.transaction, stats.span_description, stats.model)
+        f"{len(part)}:{part}"
+        for part in (
+            stats.agent_label_source.value,
+            stats.agent_label,
+            stats.span_name,
+            stats.model,
+        )
     )
     prehashed_fingerprint = f"llm-cache-detection-{FINGERPRINT_VERSION}-{call_site}"
     return hashlib.sha1(prehashed_fingerprint.encode()).hexdigest()
@@ -60,9 +96,12 @@ def _format_rate(rate: float) -> str:
     return f"{rate:.2%}"
 
 
-def _format_tokens(value: float) -> str:
-    """Render a token total approximately: it is extrapolated from sampled spans,
-    so digit-exact precision would overstate what is known."""
+def _format_magnitude(value: float) -> str:
+    """Render a large count approximately.
+
+    Token totals are extrapolated from sampled spans and prompt lengths are read
+    off samples EAP may have truncated, so digit-exact precision would overstate
+    what either is known to."""
     if value < 1_000:
         return f"{value:,.0f}"
     if value < 1_000_000:
@@ -79,19 +118,27 @@ def _format_usd(value: float) -> str:
     return f"${value:,.0f}"
 
 
-def _format_call_site(stats: CallSiteStats) -> str:
-    """Name the call site for a human, without repeating itself.
+def _format_call_site_label(agent_label: str, span_name: str, model: str | None = None) -> str:
+    """Name a call site for a human, without repeating itself.
 
-    The model is a grouping dimension in its own right, so it has to appear when
-    the description does not already carry it. Gen-AI span descriptions
-    conventionally end in the model (``generate_content claude-sonnet-4``),
-    though, and appending it again spends the issue stream's limited width on a
+    Both the agent label and the model are grouping dimensions in their own
+    right, so each has to appear when the span name does not already carry it.
+    Gen-AI span names conventionally embed one or the other
+    (``invoke_agent Lightweight RCA``, ``generate_content claude-sonnet-4``),
+    though, and repeating one spends the issue stream's limited width on a
     duplicate -- which is exactly the part that then gets truncated away.
     """
-    parts = [stats.transaction, stats.span_description]
-    if stats.model.casefold() not in stats.span_description.casefold():
-        parts.append(stats.model)
+    normalized_span_name = span_name.casefold()
+    parts = [span_name]
+    if agent_label.casefold() not in normalized_span_name:
+        parts.insert(0, agent_label)
+    if model is not None and model.casefold() not in normalized_span_name:
+        parts.append(model)
     return " | ".join(parts)
+
+
+def _format_call_site(stats: CallSiteStats) -> str:
+    return _format_call_site_label(stats.agent_label, stats.span_name, stats.model)
 
 
 def _build_evidence_data(
@@ -99,6 +146,7 @@ def _build_evidence_data(
     sample_calls: list[SampleCall],
     window: DetectionWindow,
     savings: SavingsEstimate | None,
+    divergence: PromptDivergence | None,
 ) -> dict[str, Any]:
     """The machine-readable half of the occurrence, which the issue page renders from."""
     stats = finding.stats
@@ -110,8 +158,11 @@ def _build_evidence_data(
         "window_days": DETECTION_WINDOW_DAYS,
         "window_start": window.start.isoformat(),
         "window_end": window.end.isoformat(),
-        "transaction": stats.transaction,
-        "span_description": stats.span_description,
+        "agent_label": stats.agent_label,
+        # The attribute the label was read from, so a reader is not misled into
+        # taking an operation name for an agent someone actually named.
+        "agent_label_source": stats.agent_label_source.value,
+        "span_name": stats.span_name,
         "model": stats.model,
         "call_count": stats.call_count,
         "hit_rate": stats.hit_rate,
@@ -121,7 +172,6 @@ def _build_evidence_data(
         "sum_input_tokens": stats.sum_input_tokens,
         "sum_cache_read_tokens": stats.sum_cache_read_tokens,
         "sum_cache_creation_tokens": stats.sum_cache_creation_tokens,
-        "sample_trace_ids": [sample.trace_id for sample in sample_calls],
         "sample_traces": [
             {
                 "trace_id": sample.trace_id,
@@ -134,6 +184,31 @@ def _build_evidence_data(
             for sample in sample_calls
         ],
     }
+
+    warmth = finding.warmth
+    if warmth is not None:
+        evidence_data.update(
+            {
+                # The hit rate is read against every call, so the share of them
+                # a warm cache was available to is what says whether that rate
+                # is a fault or the arithmetic of isolated traffic.
+                "warm_call_count": warmth.warm_call_count,
+                "cacheable_share": warmth.cacheable_share,
+            }
+        )
+
+    if divergence is not None:
+        evidence_data.update(
+            {
+                "prompt_sample_count": divergence.sample_count,
+                "prompt_common_prefix_chars": divergence.common_prefix_chars,
+                "prompt_shortest_chars": divergence.shortest_prompt_chars,
+                "prompt_prefix_share": divergence.prefix_share,
+                "prompt_divergence_kind": divergence.divergence_kind.value,
+                "prompt_stable_block_chars": divergence.stable_block_chars,
+                "prompt_template_misordered": divergence.template_misordered,
+            }
+        )
 
     if savings is not None:
         evidence_data.update(
@@ -152,8 +227,9 @@ def _build_evidence_data(
         evidence_data.update(
             {
                 "contrast_model": anchor.model,
-                "contrast_transaction": anchor.transaction,
-                "contrast_span_description": anchor.span_description,
+                "contrast_agent_label": anchor.agent_label,
+                "contrast_agent_label_source": anchor.agent_label_source.value,
+                "contrast_span_name": anchor.span_name,
                 "contrast_hit_rate": anchor.hit_rate,
                 "contrast_call_count": anchor.call_count,
                 "contrast_avg_input_tokens": anchor.avg_input_tokens,
@@ -163,8 +239,64 @@ def _build_evidence_data(
     return evidence_data
 
 
+def _cache_eligible_calls_evidence(warmth: CallSiteWarmth | None) -> list[IssueEvidence]:
+    """The calls that had a warm cache to hit, as a row -- or no row at all."""
+    if warmth is None:
+        return []
+    return [
+        IssueEvidence(
+            name="Cache-eligible calls",
+            value=(
+                f"{warmth.warm_call_count:,.0f} ({_format_rate(warmth.cacheable_share)} of calls)"
+            ),
+            important=False,
+        )
+    ]
+
+
+def _prompt_divergence_evidence(divergence: PromptDivergence | None) -> list[IssueEvidence]:
+    """Where the sampled prompts stop agreeing, as rows -- or no rows at all.
+
+    Stated as facts rather than as a verdict: what the numbers add up to depends
+    on the template, which the reader has and the detector does not.
+    """
+    if divergence is None:
+        return []
+    rows = [
+        IssueEvidence(
+            name="Shared prompt prefix",
+            value=(
+                f"{_format_magnitude(divergence.common_prefix_chars)} chars across "
+                f"{divergence.sample_count} sampled prompts "
+                f"({_format_rate(divergence.prefix_share)})"
+            ),
+            important=False,
+        )
+    ]
+    if divergence.divergence_kind in DIVERGENCE_KIND_DESCRIPTIONS:
+        rows.append(
+            IssueEvidence(
+                name="Prompts first differ at",
+                value=DIVERGENCE_KIND_DESCRIPTIONS[divergence.divergence_kind],
+                important=False,
+            )
+        )
+    if divergence.stable_block_chars > 0:
+        rows.append(
+            IssueEvidence(
+                name="Identical block after it",
+                value=f"{_format_magnitude(divergence.stable_block_chars)} chars",
+                important=False,
+            )
+        )
+    return rows
+
+
 def _build_evidence_display(
-    finding: CacheFinding, sample_calls: list[SampleCall], savings: SavingsEstimate | None
+    finding: CacheFinding,
+    sample_calls: list[SampleCall],
+    savings: SavingsEstimate | None,
+    divergence: PromptDivergence | None,
 ) -> list[IssueEvidence]:
     """The human-readable half, as rows.
 
@@ -176,8 +308,14 @@ def _build_evidence_display(
 
     evidence_display = [
         IssueEvidence(name="Call site", value=_format_call_site(stats), important=False),
+        IssueEvidence(
+            name=AGENT_LABEL_EVIDENCE_NAMES[stats.agent_label_source],
+            value=stats.agent_label,
+            important=False,
+        ),
         IssueEvidence(name="Window", value=f"{DETECTION_WINDOW_DAYS}d", important=False),
         IssueEvidence(name="Calls", value=f"{stats.call_count:,}", important=False),
+        *_cache_eligible_calls_evidence(finding.warmth),
         IssueEvidence(
             name="Cache hit rate",
             value=_format_rate(stats.hit_rate),
@@ -203,26 +341,29 @@ def _build_evidence_display(
 
     evidence_display += [
         IssueEvidence(
-            name="Avg input tokens", value=_format_tokens(stats.avg_input_tokens), important=False
+            name="Avg input tokens",
+            value=_format_magnitude(stats.avg_input_tokens),
+            important=False,
         ),
         IssueEvidence(
-            name="Uncached tokens", value=_format_tokens(stats.uncached_tokens), important=False
+            name="Uncached tokens", value=_format_magnitude(stats.uncached_tokens), important=False
         ),
         IssueEvidence(
             name="Total input tokens",
-            value=_format_tokens(stats.sum_input_tokens),
+            value=_format_magnitude(stats.sum_input_tokens),
             important=False,
         ),
         IssueEvidence(
             name="Cache read tokens",
-            value=_format_tokens(stats.sum_cache_read_tokens),
+            value=_format_magnitude(stats.sum_cache_read_tokens),
             important=False,
         ),
         IssueEvidence(
             name="Cache write tokens",
-            value=_format_tokens(stats.sum_cache_creation_tokens),
+            value=_format_magnitude(stats.sum_cache_creation_tokens),
             important=False,
         ),
+        *_prompt_divergence_evidence(divergence),
     ]
 
     anchor = finding.anchor
@@ -232,7 +373,7 @@ def _build_evidence_display(
                 name="Healthy comparison",
                 value=(
                     f"{anchor.model} reaches {_format_rate(anchor.hit_rate)} cache hit rate at "
-                    f"{anchor.transaction} | {anchor.span_description}"
+                    f"{_format_call_site_label(anchor.agent_label, anchor.span_name)}"
                 ),
                 important=False,
             )
@@ -264,8 +405,10 @@ def _build_event_data(
         "platform": get_base_platform(project.platform) or "other",
         "timestamp": detection_time.isoformat(),
         "received": detection_time.isoformat(),
+        # Tagged with the attribute the label came from, so filtering the issue
+        # stream by it reaches the same spans the finding was derived from.
         "tags": {
-            "transaction": stats.transaction,
+            stats.agent_label_source.value: stats.agent_label,
             "gen_ai.request.model": stats.model,
         },
     }
@@ -286,6 +429,7 @@ def send_llm_cache_issue_to_platform(
     sample_calls: list[SampleCall],
     window: DetectionWindow,
     savings: SavingsEstimate | None,
+    divergence: PromptDivergence | None,
 ) -> None:
     """Produce an occurrence for a flagged call-site group."""
     stats = finding.stats
@@ -300,11 +444,11 @@ def send_llm_cache_issue_to_platform(
         issue_title=FINDING_TITLES[finding.outcome],
         subtitle=_format_call_site(stats),
         resource_id=None,
-        evidence_data=_build_evidence_data(finding, sample_calls, window, savings),
-        evidence_display=_build_evidence_display(finding, sample_calls, savings),
+        evidence_data=_build_evidence_data(finding, sample_calls, window, savings, divergence),
+        evidence_display=_build_evidence_display(finding, sample_calls, savings, divergence),
         type=LLMCacheUsageGroupType,
         detection_time=now,
-        culprit=stats.transaction,
+        culprit=stats.agent_label,
         level="warning",
     )
 
